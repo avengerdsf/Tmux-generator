@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 import base64
 import json
@@ -39,7 +40,7 @@ def shell_quote(value: object) -> str:
 
 
 def tmux_target(value: str) -> str:
-    return value if value.startswith("$") else shell_quote(value)
+    return f'"{value}"' if value.startswith("$") else shell_quote(value)
 
 
 def sanitize_command_name(value: str, fallback: str) -> str:
@@ -92,18 +93,30 @@ def import_script(script: str) -> dict:
     raise ValueError("unsupported tmux-generator script")
 
 
+def _split_weights(node: dict) -> list[int]:
+    children = node.get("children") or []
+    if len(children) == 2:
+        ratio = max(1, min(99, int(node.get("ratio", 50))))
+        return [ratio, 100 - ratio]
+    return [1] * len(children)
+
+
 def _pane_rects(node: dict, rect: tuple[float, float, float, float], result: list[dict]) -> list[dict]:
     if node.get("type") == "pane":
         result.append({"id": node.get("id", ""), "pane": node, "rect": rect})
         return result
     children = node.get("children") or []
-    count = len(children) or 1
+    weights = _split_weights(node)
+    total = sum(weights)
     x, y, w, h = rect
-    for index, child in enumerate(children):
-        if node.get("direction") == "row":
-            _pane_rects(child, (x + w * index / count, y, w / count, h), result)
+    offset = 0.0
+    for child, weight in zip(children, weights):
+        share = weight / total
+        if node.get("direction", "row") == "row":
+            _pane_rects(child, (x + w * offset, y, w * share, h), result)
         else:
-            _pane_rects(child, (x, y + h * index / count, w, h / count), result)
+            _pane_rects(child, (x, y + h * offset, w, h * share), result)
+        offset += share
     return result
 
 
@@ -131,6 +144,7 @@ def _yaml_node(node: dict, window: dict, indent: int = 0) -> list[str]:
             f"{sp}  id: {node.get('id', '')}",
             f"{sp}  title: {json.dumps(node.get('title', ''), ensure_ascii=False)}",
             f"{sp}  command: {json.dumps(node.get('command', ''), ensure_ascii=False)}",
+            *([f"{sp}  ready_command: {json.dumps(node['ready_command'], ensure_ascii=False)}"] if node.get("ready_command") else []),
         ]
     lines = [
         f"{sp}- type: split",
@@ -168,27 +182,49 @@ def generate_yaml(config: dict, quick: QuickCommandOptions | None = None) -> str
     return "\n".join(lines) + "\n"
 
 
-def _tmux_node(node: dict, target: str, commands: list[str], window: dict) -> None:
+def _pane_shell_command(node: dict) -> str:
+    command = node.get("command") or ""
+    ready = node.get("ready_command") or ""
+    if not command.strip():
+        return "bash -i"
+    # A custom rcfile runs in the same interactive shell as the final prompt.
+    # Keep stdin attached to the pane and preserve the original command text.
+    startup = '[ ! -f "$HOME/.bashrc" ] || source "$HOME/.bashrc"\n'
+    run = "eval -- " + shell_quote(command)
+    if ready.strip():
+        checker = 'until eval -- "$1"; do sleep 0.5; done'
+        startup += (
+            f"if timeout 30s bash -c {shell_quote(checker)} tmux-generator {shell_quote(ready)}; then\n"
+            f"    {run}\n"
+            "else\n"
+            "    printf '%s\\n' 'Startup condition failed or timed out (30s); command not started.' >&2\n"
+            "fi\n"
+        )
+    else:
+        startup += run + "\n"
+    launcher = "exec bash --rcfile <(printf '%s\\n' \"$1\") -i"
+    return f"bash -c {shell_quote(launcher)} tmux-generator {shell_quote(startup)}"
+
+
+def _tmux_node(node: dict, target: str, commands: list[str], panes: list[tuple[dict, str]], counter) -> None:
     if node.get("type") == "pane":
-        order = _pane_order_map(window).get(node.get("id", ""), 0)
-        raw_title = node.get("title") or node.get("id", "")
-        title = f"[{_pane_order_label(order)}] {raw_title}"
-        commands.append(f"# pane {_pane_order_label(order)} / {node.get('id', '')} / {node.get('title', '')}")
-        commands.append(f"tmux set-option -p -t {tmux_target(target)} @my_title {shell_quote(raw_title)}")
-        commands.append(f"tmux select-pane -t {tmux_target(target)} -T {shell_quote(title)}")
-        if node.get("command"):
-            commands.append(f"tmux send-keys -t {tmux_target(target)} {shell_quote(node['command'])} C-m")
+        panes.append((node, target))
         return
     children = node.get("children") or []
     if not children:
+        panes.append((node, target))
         return
-    _tmux_node(children[0], target, commands, window)
-    for index, child in enumerate(children[1:]):
-        flag = "-h" if node.get("direction") == "row" else "-v"
-        first_pane = ordered_panes({"layout": child})[0]
-        child_target = "$pane_" + _pane_order_label(_pane_order_map(window).get(first_pane["id"], index + 2))
-        commands.append(f"{child_target[1:]}=$(tmux split-window {flag} -t {tmux_target(target)} -P -F '#{{pane_id}}')")
-        _tmux_node(child, child_target, commands, window)
+    # Split the entire parent before recursing into either child.
+    targets = [target]
+    weights = _split_weights(node)
+    flag = "-h" if node.get("direction", "row") == "row" else "-v"
+    for index in range(1, len(children)):
+        child_var = f"pane_{next(counter):02d}"
+        percent = max(1, min(99, round(100 * sum(weights[index:]) / sum(weights[index - 1:]))))
+        commands.append(f"{child_var}=$(tmux split-window {flag} -p {percent} -t {tmux_target(targets[-1])} -P -F '#{{pane_id}}' 'sleep infinity')")
+        targets.append("$" + child_var)
+    for child, child_target in zip(children, targets):
+        _tmux_node(child, child_target, commands, panes, counter)
 
 
 def tmux_commands(config: dict, include_comments: bool = True) -> list[str]:
@@ -197,15 +233,39 @@ def tmux_commands(config: dict, include_comments: bool = True) -> list[str]:
     commands: list[str] = []
     if include_comments:
         commands.extend(["# 启动命令", "# pane order: top-to-bottom first, then left-to-right"])
-    commands.append(f"tmux new-session -d -s {shell_quote(session)} -n {shell_quote(windows[0].get('name', 'main'))}")
-    commands.append(f"tmux set-window-option -t {shell_quote(session)} pane-border-status top")
-    commands.append(f"tmux set-window-option -t {shell_quote(session)} pane-border-format {shell_quote(' [ #{@my_title} ] ')}")
-    commands.append(f"tmux set-option -t {shell_quote(session)} mouse on")
-    commands.append(f"tmux set-option -t {shell_quote(session)} allow-rename off")
+    counter = count(1)
+    launches: list[str] = []
+    first_target = ""
     for index, window in enumerate(windows):
-        if index > 0:
-            commands.append(f"tmux new-window -t {shell_quote(session)} -n {shell_quote(window.get('name', 'window'))}")
-        _tmux_node(window.get("layout") or {"type": "pane"}, f"{session}:{index}.0", commands, window)
+        var = f"pane_{next(counter):02d}"
+        target = "$" + var
+        name = shell_quote(window.get("name", "main" if index == 0 else "window"))
+        if index == 0:
+            first_target = target
+            commands.append(f"{var}=$(tmux new-session -d -s {shell_quote(session)} -n {name} -x \"$(tput cols 2>/dev/null || echo 80)\" -y \"$(tput lines 2>/dev/null || echo 24)\" -P -F '#{{pane_id}}' 'sleep infinity')")
+            commands.append(f"tmux set-option -t {shell_quote(session)} mouse on")
+        else:
+            commands.append(f"{var}=$(tmux new-window -d -t {shell_quote(session + ':')} -n {name} -P -F '#{{pane_id}}' 'sleep infinity')")
+        window_var = f"window_{index + 1:02d}"
+        commands.append(f"{window_var}=$(tmux display-message -p -t {tmux_target(target)} '#{{window_id}}')")
+        window_target = tmux_target("$" + window_var)
+        commands.append(f"tmux set-window-option -t {window_target} pane-border-status top")
+        commands.append(f"tmux set-window-option -t {window_target} pane-border-format {shell_quote(' [ #{@my_title} ] ')}")
+        commands.append(f"tmux set-window-option -t {window_target} allow-rename off")
+        panes: list[tuple[dict, str]] = []
+        _tmux_node(window.get("layout") or {"type": "pane"}, target, commands, panes, counter)
+        orders = _pane_order_map(window)
+        for node, pane_target in panes:
+            order = _pane_order_label(orders.get(node.get("id", ""), 0))
+            raw_title = node.get("title") or node.get("id", "")
+            title = f"[{order}] {raw_title}"
+            commands.append(f"# pane {order}")
+            commands.append(f"tmux set-option -p -t {tmux_target(pane_target)} @my_title {shell_quote(raw_title)}")
+            commands.append(f"tmux select-pane -t {tmux_target(pane_target)} -T {shell_quote(title)}")
+            launches.append(f"tmux respawn-pane -k -t {tmux_target(pane_target)} {shell_quote(_pane_shell_command(node))}")
+    commands.extend(launches)
+    commands.append('tmux select-window -t "$window_01"')
+    commands.append(f"tmux select-pane -t {tmux_target(first_target)}")
     commands.append(f"tmux attach -t {shell_quote(session)}")
     return commands
 

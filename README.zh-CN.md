@@ -79,6 +79,22 @@ http://<服务器局域网IP>:6060
 }
 ```
 
+## Pane 多行启动命令
+
+启动命令可直接填写多行 Bash，例如：
+
+```bash
+cd ~/Code/elevation_mapping
+source devel/setup.bash
+roslaunch r1_robot_state_tf state_tf.launch
+```
+
+所有窗格先按布局创建，再在各自的交互式 Bash 中执行完整的 `~/.bashrc` 和启动命令。多行命令、引号、变量、管道和 here-document 保持 Bash 语义；不再通过 `tmux send-keys` 输入命令。命令执行结束或按 Ctrl+C 后，原 Shell 保留工作目录和环境。若 `.bashrc` 有交互式选择，仍须完成选择或自行设置默认值。
+
+窗格默认并行启动。可在依赖服务的窗格设置“启动就绪条件”：例如单独建立一个启动命令为 `roscore` 的窗格，其余 ROS 窗格的就绪条件填写 `rosparam get /run_id >/dev/null 2>&1`。条件在 `.bashrc` 加载后每 0.5 秒检查，最长等待 30 秒；失败时不执行启动命令。就绪条件应使用返回码表示是否就绪，并可包含所需的环境初始化。
+
+旧版导出的脚本仍可按内嵌项目元数据导入；重新导出即可使用新启动机制。
+
 ## 测试
 
 ```bash

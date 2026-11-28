@@ -79,6 +79,22 @@ Example:
 }
 ```
 
+## Multiline pane commands
+
+Enter ordinary multiline Bash commands, for example:
+
+```bash
+cd ~/workspace
+source devel/setup.bash
+roslaunch my_package example.launch
+```
+
+All panes are laid out before their commands start. Each pane loads `~/.bashrc` in an interactive Bash and runs the complete command text in that same shell, rather than using simulated keystrokes. The prompt retains the working directory and environment when the command returns or is interrupted with Ctrl+C. Interactive prompts in `.bashrc` must still be answered or configured by the user.
+
+Panes start concurrently. For dependent services, set the optional readiness command, such as `rosparam get /run_id >/dev/null 2>&1` for ROS panes when a separate pane starts `roscore`. The readiness command runs after Bash initialization and is retried every 0.5 seconds for up to 30 seconds; the startup command is not executed on timeout. Use an exit status to indicate readiness and include any initialization the check itself needs.
+
+Previously exported scripts remain importable using the embedded project metadata; export again to use the new launcher.
+
 ## Tests
 
 ```bash
